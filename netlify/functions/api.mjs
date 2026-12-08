@@ -16,8 +16,20 @@ const mkKey = () => {
   return s.match(/.{4}/g).join("-");
 };
 
+const parseUA = (ua, i = {}) => {
+  const w = +i.w || 0, h = +i.h || 0, tp = +i.tp || 0;
+  const dev = /iPad/.test(ua) ? "iPad" : /iPhone/.test(ua) ? "iPhone" : /Android/.test(ua) ? (/Mobile/.test(ua) ? "Android phone" : "Android tablet") : /Macintosh/.test(ua) ? (tp > 1 ? "iPad" : "Mac") : /Windows/.test(ua) ? "Windows PC" : /CrOS/.test(ua) ? "Chromebook" : /Linux/.test(ua) ? "Linux PC" : "Unknown device";
+  let os = "", m;
+  if ((m = ua.match(/CPU (?:iPhone )?OS (\d+)[_.](\d+)/))) os = "iOS " + m[1] + "." + m[2];
+  else if ((m = ua.match(/Android ([\d.]+)/))) os = "Android " + m[1];
+  else if (/Windows/.test(ua)) os = "Windows";
+  else if (/Mac OS X/.test(ua)) os = "macOS";
+  const br = /Edg\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera" : /FxiOS|Firefox/.test(ua) ? "Firefox" : /CriOS|Chrome/.test(ua) ? "Chrome" : /Safari/.test(ua) ? "Safari" : "Browser";
+  return [dev, os, br, w && h ? w + "x" + h : ""].filter(Boolean).join(" \u00b7 ");
+};
+
 export default async (req) => {
-  const s = getStore("n5gate");
+  const s = getStore({ name: "n5gate", consistency: "strong" });
   const url = new URL(req.url);
   const route = url.pathname.replace(/^\/api\//, "");
   const b = req.method === "POST" ? await req.json().catch(() => ({})) : {};
@@ -35,6 +47,7 @@ export default async (req) => {
   if (route === "status") {
     const r = await s.get(`req:${url.searchParams.get("id")}`, { type: "json" });
     if (!r) return json({ status: "unknown" }, 404);
+    if (r.status === "approved" && r.key) { const kk = await s.get(`key:${r.key}`, { type: "json" }); if (kk && kk.revoked) return json({ status: "revoked" }); }
     return json({ status: r.status, key: r.status === "approved" ? r.key : undefined });
   }
 
@@ -43,9 +56,14 @@ export default async (req) => {
     const device = String(b.device || "");
     if (!key || device.length < 16) return json({ error: "Invalid key." }, 400);
     const k = await s.get(`key:${key}`, { type: "json" });
-    if (!k || k.revoked) return json({ error: "Invalid o na-revoke na ang key." }, 403);
-    if (!k.device) { k.device = device; k.boundAt = Date.now(); await s.setJSON(`key:${key}`, k); }
-    else if (k.device !== device) return json({ error: "Nakarehistro na ang key na ito sa ibang device." }, 403);
+    if (!k) return json({ error: "Invalid o na-revoke na ang key." }, 403);
+    const ev = { t: Date.now(), ip: (req.headers.get("x-nf-client-connection-ip") || req.headers.get("x-forwarded-for") || "").split(",")[0].trim(), d: parseUA(req.headers.get("user-agent") || "", b.info), id: device.slice(0, 6) };
+    k.log = k.log || [];
+    const note = async (ok, why) => { k.log.unshift({ ...ev, ok, why }); k.log = k.log.slice(0, 30); if (!ok) k.blocked = (k.blocked || 0) + 1; await s.setJSON(`key:${key}`, k); };
+    if (k.revoked) { await note(false, "revoked key"); return json({ error: "Invalid o na-revoke na ang key." }, 403); }
+    if (!k.device) { k.device = device; k.boundAt = ev.t; k.bound = { ip: ev.ip, d: ev.d }; }
+    else if (k.device !== device) { await note(false, "different device"); return json({ error: "Nakarehistro na ang key na ito sa ibang device." }, 403); }
+    k.logins = (k.logins || 0) + 1; k.lastSeen = ev.t; await note(true, "login");
     const html = readFileSync(join(process.env.LAMBDA_TASK_ROOT || process.cwd(), "content", "study.html"), "utf8");
     const out = html.includes("</body>") ? html.replace(/<\/body>(?![\s\S]*<\/body>)/, WIDGET + "</body>") : html + WIDGET;
     return new Response(out, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
@@ -76,7 +94,7 @@ export default async (req) => {
     if (act === "list") {
       const { blobs } = await s.list({ prefix: "req:" });
       const reqs = (await Promise.all(blobs.map((x) => s.get(x.key, { type: "json" })))).filter(Boolean);
-      for (const r of reqs) if (r.key) { const k = await s.get(`key:${r.key}`, { type: "json" }); r.bound = !!k?.device; r.revoked = !!k?.revoked; }
+      for (const r of reqs) if (r.key) { const k = await s.get(`key:${r.key}`, { type: "json" }); r.bound = !!k?.device; r.revoked = !!k?.revoked; r.info = k ? { boundAt: k.boundAt, bound: k.bound, lastSeen: k.lastSeen, logins: k.logins || 0, blocked: k.blocked || 0, log: (k.log || []).slice(0, 8) } : null; }
       return json(reqs.sort((a, z) => z.created - a.created));
     }
     if (act === "reviews") {
@@ -99,7 +117,7 @@ export default async (req) => {
       await s.setJSON(`key:${key}`, { key, reqId: r.id, device: null, revoked: false });
       r.status = "approved"; r.key = key; await s.setJSON(`req:${r.id}`, r);
     } else if (act === "reject") { r.status = "rejected"; await s.setJSON(`req:${r.id}`, r); }
-    else if (act === "reset" && r.key) { const k = await s.get(`key:${r.key}`, { type: "json" }); k.device = null; await s.setJSON(`key:${r.key}`, k); }
+    else if (act === "reset" && r.key) { const k = await s.get(`key:${r.key}`, { type: "json" }); k.device = null; k.bound = null; k.log = [{ t: Date.now(), ok: false, why: "device reset by seller", d: "", ip: "" }, ...(k.log || [])].slice(0, 30); await s.setJSON(`key:${r.key}`, k); }
     else if (act === "revoke" && r.key) { const k = await s.get(`key:${r.key}`, { type: "json" }); k.revoked = true; await s.setJSON(`key:${r.key}`, k); }
     return json({ ok: true });
   }
